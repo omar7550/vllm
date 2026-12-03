@@ -46,6 +46,7 @@ from vllm.v1.worker.replayssm_utils import (
     assign_replayssm_decode_planners,
 )
 from vllm.v1.worker.utils import (
+    _block_copy_runs,
     allocate_kv_cache,
     bind_kv_cache,
     bind_kv_cache_to_layers,
@@ -648,6 +649,227 @@ def test_copy_kv_cache_blocks_inplace_cuda_unaligned_blocks():
     )
 
     torch.testing.assert_close(cache, expected)
+
+
+def _apply_copy_runs(buf: torch.Tensor, runs: np.ndarray) -> None:
+    """Apply byte copy runs produced by `_block_copy_runs` to `buf`."""
+    base = buf.data_ptr()
+    raw = buf.view(torch.uint8).reshape(-1)
+    for src, dst, size in runs.T:
+        src_off = int(src) - base
+        dst_off = int(dst) - base
+        size_int = int(size)
+        assert src_off >= 0 and src_off + size_int <= raw.numel()
+        assert dst_off >= 0 and dst_off + size_int <= raw.numel()
+        raw[dst_off : dst_off + size_int] = raw[src_off : src_off + size_int]
+
+
+def test_block_copy_runs_merges_permuted_lbnhc_pages():
+    """Views whose dims are permuted relative to storage (e.g. [H, N, C] over
+    LBNHC [N, H, C]) must still collapse contiguous pages into a single run."""
+    num_blocks = 16
+    page = 59 * 2 * 64 * 144  # 1,087,488 B
+    buf = torch.zeros(num_blocks * page, dtype=torch.uint8)
+    attn = buf.as_strided((num_blocks, 59, 2, 64, 144), (page, 18432, 144, 288, 1))
+    gdn = buf.as_strided(
+        (num_blocks, 1, 1, 1, 1073152), (page, 1073152, 1073152, 1073152, 1)
+    )
+    block_ids = np.array([[1, 2, 3], [10, 11, 12]], dtype=np.int64)
+
+    single = _block_copy_runs(attn, block_ids[:, :1])
+    assert single.shape == (3, 1)
+    assert single[0, 0] == attn.data_ptr() + 1 * page
+    assert single[1, 0] == attn.data_ptr() + 10 * page
+    assert single[2, 0] == page
+
+    runs = np.concatenate(
+        [_block_copy_runs(view, block_ids) for view in [gdn] * 10 + [attn] * 10],
+        axis=1,
+    )
+    assert runs.shape == (3, 60)
+
+    # Two merged copies of a single LBNHC view with F-order block_ids (indices.T)
+    # must stay C-contiguous so _copy_runs_kernel's flat row-major indexing
+    # (`runs_ptr + k * num_runs + run`) reads addresses and sizes correctly.
+    two_copies = np.array([[1, 10], [2, 11]], dtype=np.int64).T
+    merged = _block_copy_runs(attn, two_copies)
+    assert merged.shape == (3, 2)
+    assert merged.flags["C_CONTIGUOUS"]
+    flat = torch.from_numpy(merged).reshape(-1)
+    assert flat[0] == attn.data_ptr() + 1 * page
+    assert flat[1] == attn.data_ptr() + 2 * page
+    assert flat[2] == attn.data_ptr() + 10 * page
+    assert flat[3] == attn.data_ptr() + 11 * page
+    assert flat[4] == page
+    assert flat[5] == page
+
+
+def test_copy_kv_cache_blocks_inplace_cuda_layout_and_empty_runs(monkeypatch):
+    """CUDA copy path must upload a C-contiguous run table even when pin_memory
+    is disabled, and must return early when all views produce empty runs."""
+    import vllm.v1.worker.utils as worker_utils
+
+    launched: list[tuple[tuple[int, int], torch.Tensor, int, int]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(runs_tensor, num_runs, WORD, BLOCK):
+                launched.append((grid, runs_tensor, num_runs, WORD))
+
+            return _launch
+
+    class _CudaViewProxy:
+        """Minimal CPU-backed proxy presenting device.type == 'cuda'."""
+
+        def __init__(self, tensor: torch.Tensor):
+            self._t = tensor
+            self.device = torch.device("cuda", 0)
+            self.shape = tensor.shape
+
+        def stride(self, *args):
+            return self._t.stride(*args)
+
+        def data_ptr(self) -> int:
+            return self._t.data_ptr()
+
+        def element_size(self) -> int:
+            return self._t.element_size()
+
+        def untyped_storage(self):
+            return self._t.untyped_storage()
+
+        def unflatten(self, dim: int, sizes: tuple[int, ...]):
+            return _CudaViewProxy(self._t.unflatten(dim, sizes))
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(worker_utils, "_copy_runs_kernel", _FakeKernel())
+    monkeypatch.setattr(
+        worker_utils,
+        "tl",
+        SimpleNamespace(int64="int64", int32="int32", int16="int16", int8="int8"),
+    )
+    monkeypatch.setattr(
+        worker_utils,
+        "triton",
+        SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b),
+    )
+    monkeypatch.setattr(
+        worker_utils,
+        "async_tensor_h2d",
+        # Simulates pin_memory=False (torch.from_numpy preserves input layout).
+        lambda data, device, **kwargs: torch.from_numpy(data),
+    )
+
+    # 1. Two merged copies on a single LBNHC attention view (2 layers in backing
+    # storage so storage.nbytes() != num_blocks * scheduler_block_stride).
+    num_blocks = 8
+    page = 59 * 2 * 64 * 144
+    buf = torch.zeros(2 * num_blocks * page, dtype=torch.uint8)
+    attn_layer0 = buf.as_strided((num_blocks * 59, 2, 64, 144), (18432, 144, 288, 1))
+    copies = [KVCacheBlockCopy(1, 5), KVCacheBlockCopy(2, 6)]
+
+    copy_kv_cache_blocks_inplace([_CudaViewProxy(attn_layer0)], num_blocks, copies)
+    assert len(launched) == 1
+    grid, runs_tensor, num_runs, _ = launched[0]
+    assert grid[0] == 2 and num_runs == 2
+    assert runs_tensor.is_contiguous()
+    assert runs_tensor.stride() == (2, 1)
+    # Verify flat kernel indexing reads src, dst, word-size in row-major order.
+    raw = runs_tensor.untyped_storage()
+    flat = torch.empty(0, dtype=torch.int64).set_(raw).view(6)
+    assert flat[0] == attn_layer0.data_ptr() + 1 * page
+    assert flat[1] == attn_layer0.data_ptr() + 2 * page
+    assert flat[2] == attn_layer0.data_ptr() + 5 * page
+    assert flat[3] == attn_layer0.data_ptr() + 6 * page
+    assert flat[4] == page // 8
+    assert flat[5] == page // 8
+
+    # 2. All-empty inner-dimension view must return early without raising.
+    launched.clear()
+    empty_backing = torch.zeros(32, dtype=torch.uint8)
+    empty_view = empty_backing.as_strided((4, 0, 8), (4, 8, 1))
+    copy_kv_cache_blocks_inplace(
+        [_CudaViewProxy(empty_view)], 4, [KVCacheBlockCopy(0, 1)]
+    )
+    assert launched == []
+
+
+def test_block_copy_runs_permuted_noncontiguous_and_edge_cases():
+    """Verify run merging and exact byte semantics across permuted, strided,
+    broadcasted, unit-sized, zero-sized, and multi-byte views."""
+    block_ids = np.array([[0, 2], [1, 3]], dtype=np.int64)
+
+    # 1. Permuted dims with an outer stride gap and multi-byte dtype (int16):
+    # logical (4, 3, 2) with strides (2, 20, 1) merges (4, 2) + (2, 1) -> 8 elems
+    # per outer slice, leaving 3 runs per block copy without touching gap bytes.
+    page = 64
+    buf = torch.arange(4 * page, dtype=torch.int16)
+    expected = buf.clone()
+    view = buf.as_strided((4, 4, 3, 2), (page, 2, 20, 1), storage_offset=3)
+    expected_view = expected.as_strided(
+        (4, 4, 3, 2), (page, 2, 20, 1), storage_offset=3
+    )
+    expected_view[block_ids[1]] = expected_view[block_ids[0]]
+
+    runs = _block_copy_runs(view, block_ids)
+    assert runs.shape == (3, 6)
+    assert np.all(runs[2] == 8 * view.element_size())
+    _apply_copy_runs(buf, runs)
+    assert torch.equal(buf, expected)
+
+    # 2. Broadcasted (stride=0) dim must not block merging of contiguous dims
+    # or emit redundant duplicate runs.
+    b_buf = torch.arange(4 * 8, dtype=torch.int32)
+    b_expected = b_buf.clone()
+    b_view = b_buf.view(4, 1, 8).expand(4, 5, 8)
+    b_expected_view = b_expected.view(4, 1, 8).expand(4, 5, 8)
+    b_expected_view[block_ids[1], 0] = b_expected_view[block_ids[0], 0]
+
+    b_runs = _block_copy_runs(b_view, block_ids)
+    assert b_runs.shape == (3, 2)
+    assert np.all(b_runs[2] == 8 * b_view.element_size())
+    _apply_copy_runs(b_buf, b_runs)
+    assert torch.equal(b_buf, b_expected)
+
+    # 3. Zero-sized dimension produces an empty [3, 0] int64 run array.
+    empty = torch.empty((4, 0, 8), dtype=torch.uint8)
+    e_runs = _block_copy_runs(empty, block_ids)
+    assert e_runs.shape == (3, 0)
+    assert e_runs.dtype == np.int64
+
+
+def test_block_copy_runs_random_permuted_views_match_indexing():
+    """Across random dim permutations, unit dims, and sliced views, applying
+    `_block_copy_runs` matches `blocks[dst] = blocks[src]` byte-for-byte."""
+    rng = np.random.default_rng(0)
+    block_ids = np.array([[0, 2], [1, 3]], dtype=np.int64)
+    dtypes = (torch.uint8, torch.int16, torch.int32)
+
+    for _ in range(40):
+        dtype = dtypes[int(rng.integers(len(dtypes)))]
+        inner_shape = tuple(int(x) for x in rng.integers(1, 5, size=4))
+        # Optional stride gaps on some dims (sliced/padded views).
+        base_shape = (
+            4,
+            *(s + int(rng.integers(0, 2)) for s in inner_shape),
+        )
+        raw = torch.arange(int(np.prod(base_shape)), dtype=dtype)
+        expected = raw.clone()
+
+        slices = (slice(None), *(slice(0, s) for s in inner_shape))
+        perm = [0, *(1 + p for p in rng.permutation(len(inner_shape)))]
+        view = raw.view(base_shape)[slices].permute(perm)
+        expected_view = expected.view(base_shape)[slices].permute(perm)
+        expected_view[block_ids[1]] = expected_view[block_ids[0]]
+
+        runs = _block_copy_runs(view, block_ids)
+        assert runs.dtype == np.int64
+        # Fully contiguous blocks (no gaps) must collapse to 1 run per copy.
+        if base_shape[1:] == inner_shape:
+            assert runs.shape == (3, block_ids.shape[1])
+        _apply_copy_runs(raw, runs)
+        assert torch.equal(raw, expected)
 
 
 @pytest.mark.parametrize("shared,rank", [(False, 0), (True, 0), (True, 1)])

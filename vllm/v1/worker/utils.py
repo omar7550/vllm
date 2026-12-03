@@ -991,18 +991,30 @@ def _block_copy_runs(blocks: torch.Tensor, block_ids: np.ndarray) -> np.ndarray:
         destination addresses and sizes in bytes.
 
     """
-    shape, strides = list(blocks.shape[1:]), list(blocks.stride()[1:])
+    if 0 in blocks.shape[1:]:
+        return np.empty((3, 0), dtype=np.int64)
+    # Sort non-unit, non-broadcast dims in memory order (largest stride first)
+    # so views whose logical dims are permuted against storage (e.g. [H, N, C]
+    # over an LBNHC page) still merge into contiguous runs.
+    dims = sorted(
+        (
+            (size, stride)
+            for size, stride in zip(blocks.shape[1:], blocks.stride()[1:])
+            if size != 1 and stride != 0
+        ),
+        key=lambda d: (d[1], -d[0]),
+        reverse=True,
+    )
     run_len = 1
-    while shape and (shape[-1] == 1 or strides[-1] == run_len):
-        run_len *= shape.pop()
-        strides.pop()
+    while dims and dims[-1][1] == run_len:
+        run_len *= dims.pop()[0]
     offsets = np.zeros(1, dtype=np.int64)
-    for size, stride in zip(shape, strides):
+    for size, stride in dims:
         offsets = (offsets[:, None] + np.arange(size) * stride).ravel()
     elements = (block_ids[:, :, None] * blocks.stride(0) + offsets).reshape(2, -1)
     addresses = blocks.data_ptr() + elements * blocks.element_size()
     sizes = np.full((1, addresses.shape[1]), run_len * blocks.element_size())
-    return np.concatenate([addresses, sizes])
+    return np.ascontiguousarray(np.concatenate([addresses, sizes]))
 
 
 @triton.jit(do_not_specialize=["num_runs"])
@@ -1082,6 +1094,8 @@ def copy_kv_cache_blocks_inplace(
         runs = np.concatenate(
             [_block_copy_runs(blocks, block_ids) for blocks in block_views], axis=1
         )
+        if runs.shape[1] == 0:
+            return
         # Copy in the widest word that divides every address and size.
         bits = int(np.bitwise_or.reduce(runs, axis=None))
         word_bytes = min(8, bits & -bits)
